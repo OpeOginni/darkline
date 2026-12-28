@@ -701,12 +701,12 @@ fn pair_weights(groups: &mut [Vec<Line>], rules: &[Rect], scan_ops: &mut usize) 
 }
 
 /// A year on its own, a job's or a degree's (including date forms like `01/2024` and year
-/// ranges like `2023/2024`), though `page_number` takes them for one.
+/// ranges like `2023/2024` or `Summer 2012 and 2013`), though `page_number` takes them for one.
 fn is_year(t: &str) -> bool {
     let t = t.trim();
     let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
     let year = |s: &str| s.len() == 4 && digits(s) && s.parse::<u32>().is_ok_and(|n| (1900..2100).contains(&n));
-    if year(t) {
+    if year(t) || t.split_whitespace().filter(|w| year(w)).count() == 2 {
         return true;
     }
     if let Some((a, b)) = t.split_once('/') {
@@ -737,16 +737,17 @@ fn ends_before(line: &Line, next: &Line, right: f32) -> bool {
 
 // A line on its own at the right of a block's line (a job's dates beside its title) that the page
 // reads between that line and the next: one row, so it joins that line. Left apart, it was read
-// after the whole block. All of a block's or none: with anything else at its right (a column, a
-// form's answers) the block stays whole. Not over a vertical rule, table or figure, in code or a
-// scan's own text, nor a list's item or a page number, which a contents page's headings do
-// without.
+// after the whole block. Several under one another (a place over the dates) go one to a row when
+// they end at one edge, as an address beside another doesn't. All of a block's or none: with
+// anything else at its right (a column, a form's answers) the block stays whole. Not over a
+// vertical rule, table or figure, in code or a scan's own text, nor a list's item or a page
+// number, which a contents page's headings do without.
 fn join_asides(groups: &mut Vec<Vec<Line>>, rules: &[Rect], found: &[Found], figures: &[Rect], scan_ops: &mut usize) {
     if groups.len() <= 1 || !groups.iter().any(|g| g.len() >= 2) {
         return;
     }
     let mut budget = MAX_LINE_SCAN_OPS;
-    let mut by_y1: Vec<(f32, f32, usize)> = groups.iter().enumerate().flat_map(|(g, ls)| ls.iter().map(move |l| (l.bbox.y1, l.bbox.x0, g))).collect();
+    let mut by_y1: Vec<(f32, f32, usize, usize)> = groups.iter().enumerate().flat_map(|(g, ls)| ls.iter().enumerate().map(move |(j, l)| (l.bbox.y1, l.bbox.x0, g, j))).collect();
     by_y1.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
     let mut all_orders: Vec<usize> = groups.iter().flat_map(|g| g.iter().map(|l| l.order)).collect();
     all_orders.sort_unstable();
@@ -774,9 +775,9 @@ fn join_asides(groups: &mut Vec<Vec<Line>>, rules: &[Rect], found: &[Found], fig
         'lines: for (k, line) in block.iter().enumerate() {
             let (y, tol) = (line.bbox.y1, 0.5 * line.size);
             let lo = by_y1.partition_point(|r| r.0 < y - tol);
-            let mut beside: Option<usize> = None;
+            let mut beside: Option<(usize, usize)> = None;
             let mut two = false;
-            for &(ry, rx, g) in &by_y1[lo..] {
+            for &(ry, rx, g, j) in &by_y1[lo..] {
                 if ry > y + tol {
                     break;
                 }
@@ -790,19 +791,19 @@ fn join_asides(groups: &mut Vec<Vec<Line>>, rules: &[Rect], found: &[Found], fig
                         two = true;
                         break;
                     }
-                    beside = Some(g);
+                    beside = Some((g, j));
                 }
             }
             if two {
                 joins.truncate(from);
                 continue 'blocks;
             }
-            let Some(g) = beside else { continue 'lines };
-            if groups[g].len() != 1 || claimed[g] {
+            let Some((g, j)) = beside else { continue 'lines };
+            let aside = &groups[g][j];
+            if claimed[g] || (aside.bbox.x1 - groups[g][0].bbox.x1).abs() > 0.2 * aside.size {
                 joins.truncate(from);
                 continue 'blocks;
             }
-            let aside = &groups[g][0];
             let order_ok = if k + 1 < block.len() {
                 aside.order > line.order
                     && aside.order < block[k + 1].order
@@ -834,7 +835,7 @@ fn join_asides(groups: &mut Vec<Vec<Line>>, rules: &[Rect], found: &[Found], fig
             let mut column_heading = false;
             let mut budget_hit = false;
             let scan_lo = by_y1.partition_point(|r| r.0 < aside.bbox.y1);
-            for &(ry, _, h) in &by_y1[scan_lo..] {
+            for &(ry, _, h, _) in &by_y1[scan_lo..] {
                 if ry > aside.bbox.y1 + 4.5 * aside.size {
                     break;
                 }
@@ -849,6 +850,8 @@ fn join_asides(groups: &mut Vec<Vec<Line>>, rules: &[Rect], found: &[Found], fig
                         && top.y0 - aside.bbox.y1 <= 2.5 * aside.size
                         && (top.x0 - aside.bbox.x0).abs() <= 1.5 * aside.size
                         && top.x0 >= right + line.size
+                        // The next job's place and dates end where these do.
+                        && (top.x1 - aside.bbox.x1).abs() > 0.2 * aside.size
                     {
                         column_heading = true;
                         break;
@@ -901,29 +904,36 @@ fn join_asides(groups: &mut Vec<Vec<Line>>, rules: &[Rect], found: &[Found], fig
             }
             joins.push((b, k, g));
         }
+        if joins[from..].chunk_by(|a, b| a.2 == b.2).any(|rows| rows.len() < groups[rows[0].2].len()) {
+            joins.truncate(from);
+        }
         for &(_, _, g) in &joins[from..] {
             claimed[g] = true;
         }
     }
     *scan_ops = scan_ops.saturating_add(MAX_LINE_SCAN_OPS - budget);
     // Last first: a block's earlier lines keep their places, and each joined line is its own
-    // paragraph so its aside's width never stretches the lines before it.
+    // paragraph so its aside's width never stretches the lines before it. A list's item keeps the
+    // line under it (a job's title): apart, that ended the list.
+    let cut = |ls: &[Line], k: usize| {
+        k > 0 && k < ls.len() && (marker(&ls[k - 1].text).is_none() || marker(&ls[k].text).is_some() || ls[k].bbox.x0 <= ls[k - 1].bbox.x0 + 0.3 * ls[k].size)
+    };
     for (b, k, g) in joins.into_iter().rev() {
         let Some(aside) = groups[g].pop() else { continue };
-        if k + 1 < groups[b].len() {
+        if cut(&groups[b], k + 1) {
             let after = groups[b].split_off(k + 1);
             groups.push(after);
         }
-        if k > 0 {
-            let mut mid = groups[b].split_off(k);
-            mid[0].lead = Some(mid[0].text.len());
-            join_piece(&mut mid[0], aside);
-            groups.push(mid);
+        let (b, k) = if cut(&groups[b], k) {
+            let own = groups[b].split_off(k);
+            groups.push(own);
+            (groups.len() - 1, 0)
         } else {
-            let line = &mut groups[b][0];
-            line.lead = Some(line.text.len());
-            join_piece(line, aside);
-        }
+            (b, k)
+        };
+        let line = &mut groups[b][k];
+        line.lead = Some(line.text.len());
+        join_piece(line, aside);
     }
     groups.retain(|g| !g.is_empty());
 }

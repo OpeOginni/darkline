@@ -2550,6 +2550,47 @@ fn last_line_aside_joins_with_whole_block_and_all_or_none_rejects_trailing_colum
     assert!(md.contains("ACME") && md.contains("Germany"), "{md}");
 }
 
+/// A real bug's guard: with a place over the dates at the right, both came out after the last job.
+/// Two addresses side by side stay apart.
+#[test]
+fn a_place_over_the_dates_stays_with_its_job_and_addresses_apart() {
+    let mut c = String::new();
+    // Set flush right by hand: Helvetica's widths at 10 pt.
+    for (y, company, place, title, dates, did) in [
+        (700.0, "Northwind", (505.6, "Tallinn"), "Engineer", (481.6, "2016 - 2020"), "Built the billing service and moved it to a new data centre in the spring."),
+        (661.0, "Lucena Research", (470.5, "Lagos, Nigeria"), "Data Scientist", (427.7, "Summer 2012 and 2013"), "Tested trading strategies and wrote the reports for the board each month."),
+    ] {
+        text_at_size(&mut c, 10.0, 60.0, y, company);
+        text_at_size(&mut c, 10.0, place.0, y, place.1);
+        text_at_size(&mut c, 10.0, 60.0, y - 13.0, title);
+        text_at_size(&mut c, 10.0, dates.0, y - 13.0, dates.1);
+        text_at_size(&mut c, 10.0, 60.0, y - 26.0, did);
+    }
+    let md = run_markdown("place-over-dates", &c);
+    for row in ["Northwind Tallinn", "Engineer 2016 - 2020", "Lucena Research Lagos, Nigeria", "Data Scientist Summer 2012 and 2013"] {
+        assert!(md.contains(row), "missing `{row}`:\n{md}");
+    }
+
+    // In a list, the points under the job stay under it.
+    let mut c = String::new();
+    text_at_size(&mut c, 10.0, 60.0, 700.0, "- Northwind");
+    text_at_size(&mut c, 10.0, 505.6, 700.0, "Tallinn");
+    text_at_size(&mut c, 10.0, 70.0, 687.0, "Engineer");
+    text_at_size(&mut c, 10.0, 481.6, 687.0, "2016 - 2020");
+    text_at_size(&mut c, 10.0, 80.0, 674.0, "- Built the billing service and moved it to a new data centre.");
+    text_at_size(&mut c, 10.0, 80.0, 661.0, "- Led a team of four engineers through two audits.");
+    let md = run_markdown("place-over-dates-list", &c);
+    assert!(md.contains("- Northwind Tallinn Engineer 2016 - 2020\n  - Built") && md.contains("\n  - Led"), "{md}");
+
+    let mut c = String::new();
+    for (y, from, to) in [(700.0, "Northwind", "Harbour Freight"), (687.0, "Long Street 12, Tallinn 10115", "Marina Road 4, Lagos")] {
+        text_at_size(&mut c, 10.0, 60.0, y, from);
+        text_at_size(&mut c, 10.0, 330.0, y, to);
+    }
+    let md = run_markdown("two-addresses", &c);
+    assert!(!md.contains("Northwind Harbour"), "{md}");
+}
+
 #[test]
 fn preceding_wrapped_description_stays_one_paragraph_and_jobs_keep_dates() {
     let mut c = String::new();
