@@ -100,6 +100,30 @@ fn embedded_text_reads_searches_and_renders_as_typed() {
     assert!(ink > 50, "the text drew nothing ({ink} pixels)");
 }
 
+/// A real bug's guard: lines past the bottom of a box were left out of the PDF without a word.
+#[test]
+fn text_a_box_has_no_room_for_is_reported_and_carries_on_below() {
+    let d = tmp("author-text-rest");
+    let base = d.join("base.pdf");
+    ok(&["create", "-o", s(&base), "--pages", "1", "--size", "letter"]);
+    // Seven lines at this size: the first sentence wraps once.
+    let text = "Alpha wraps onto a second line in a box this narrow.\nBravo\nCharlie\nDelta\nEcho\nFoxtrot ends it.";
+    let (one, two) = (d.join("one.pdf"), d.join("two.pdf"));
+    let rep = json(&["add-text", s(&base), "-p", "1", "--text", text, "--at", "40,60,200,50", "--size", "10", "-o", s(&one)]);
+    assert_eq!(rep["warnings"][0], "3 of 7 lines didn't fit in the box and were left out", "{rep}");
+    let set = &rep["details"];
+    assert_eq!((set["lines"].as_u64(), set["rest"].as_str()), (Some(4), Some("Delta\nEcho\nFoxtrot ends it.")), "{rep}");
+    assert_eq!(set["text_rect"][3], 108.0, "four lines of 12 points from 60: {rep}");
+    // The rest goes on where the first text ended, and the page then reads as it was given.
+    let rep = json(&["add-text", s(&one), "-p", "1", "--text", set["rest"].as_str().unwrap(), "--at", "40,108,200,50", "--size", "10", "-o", s(&two)]);
+    assert!(rep.get("warnings").is_none() && rep["details"].get("rest").is_none(), "{rep}");
+    let read = json_lines(&["text", s(&two)])[0]["text"].as_str().unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(read, text.split_whitespace().collect::<Vec<_>>().join(" "));
+
+    let out = mcp_call(&d, "content", serde_json::json!({"file": s(&base), "op": "add_text", "page": 1, "output": s(&d.join("mcp.pdf")), "text": text, "rect": [40, 60, 240, 110], "font_size": 10}));
+    assert_eq!((out["rest"].as_str(), out["warnings"].as_array().map(Vec::len)), (Some("Delta\nEcho\nFoxtrot ends it."), Some(1)), "{out}");
+}
+
 #[test]
 fn two_embedded_text_boxes_on_one_page_both_read() {
     let d = tmp("author-text-twice");
