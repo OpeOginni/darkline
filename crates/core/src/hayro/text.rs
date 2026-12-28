@@ -15,7 +15,7 @@ use kurbo::{Affine, BezPath, PathEl, Rect as KRect};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
-use unicode_normalization::char::is_combining_mark;
+use unicode_normalization::char::{compose, is_combining_mark};
 
 /// Glyph-space box of an em, in the 1000-units-per-em space glyph transforms map from.
 const ASCENT: f64 = 880.0;
@@ -330,6 +330,61 @@ fn same_cluster_place(a: &RawGlyph, b: &RawGlyph, both_zero: bool) -> bool {
     dot(diff, d).abs() <= max_u && dot(diff, n).abs() <= max_v
 }
 
+/// The combining mark of an accent TeX's fonts draw apart from its letter. Not ASCII's `^` and `~`,
+/// which code sets as themselves.
+fn combining(accent: char) -> Option<char> {
+    Some(match accent {
+        '`' => '\u{300}',
+        '´' => '\u{301}',
+        'ˆ' => '\u{302}',
+        '˜' => '\u{303}',
+        '¯' => '\u{304}',
+        '˘' => '\u{306}',
+        '˙' => '\u{307}',
+        '¨' => '\u{308}',
+        '˚' => '\u{30A}',
+        '˝' => '\u{30B}',
+        'ˇ' => '\u{30C}',
+        '¸' => '\u{327}',
+        '˛' => '\u{328}',
+        _ => return None,
+    })
+}
+
+/// `letter` with `accent` drawn on it, as the one character they make ("¨" on "u" is "ü"), if they do.
+/// TeX centres an accent on its letter (within 0.04 em in real files), 0.25 em up on a capital. One
+/// standing alone is 0.36 em or more from the letters beside it, and one on two letters is half a
+/// letter from each.
+fn accented(accent: &RawGlyph, letter: &RawGlyph) -> Option<RawGlyph> {
+    let only = |g: &RawGlyph| g.text.chars().next().filter(|c| c.len_utf8() == g.text.len());
+    let mark = combining(only(accent)?)?;
+    let base = match only(letter)? {
+        'ı' => 'i',
+        // The second is where Adobe's glyph list puts `dotlessj`.
+        'ȷ' | '\u{F6BE}' => 'j',
+        c => c,
+    };
+    let c = compose(base, mark)?;
+    let [mut tl, mut tr, br, bl] = letter.quad.points;
+    let [_, _, end, start] = accent.quad.points;
+    let off = Point::new((start.x + end.x - bl.x - br.x) / 2.0, (start.y + end.y - bl.y - br.y) / 2.0);
+    let along = letter.quad.direction();
+    let across = Point::new(-along.y, along.x);
+    let rise = dot(off, across);
+    let on_it = dot(off, along).abs() < 0.1 * letter.size && rise.abs() < 0.5 * letter.size;
+    if !on_it {
+        return None;
+    }
+    // Up over a raised accent, but no wider than the letter: "´" is wider than "ı", and its box
+    // would close the space after "así".
+    if dot(off, Point::new(tl.x - bl.x, tl.y - bl.y)) > 0.0 {
+        for p in [&mut tl, &mut tr] {
+            *p = Point::new(p.x + across.x * rise, p.y + across.y * rise);
+        }
+    }
+    Some(RawGlyph { text: c.to_string(), quad: Quad { points: [tl, tr, br, bl] }, ..letter.clone() })
+}
+
 fn has_combining_mark(s: &str) -> bool {
     s.nfd().any(|c| is_combining_mark(c) && !is_invisible_format(c))
 }
@@ -357,6 +412,8 @@ struct Collect {
     zero_advance: Vec<bool>,
     /// Whether each collected glyph came from an accepted `/ActualText` sequence.
     from_actual: Vec<bool>,
+    /// Whether an accent was collected ([`combining`]); most pages have none to join to a letter.
+    accents: bool,
     /// Fonts read so far (styled): the font dictionary's identity, its `RawGlyph::font` key and
     /// weight. A page uses a handful, so a list.
     fonts: Vec<(u64, u32, u16)>,
@@ -965,7 +1022,10 @@ impl<'a> Device<'a> for Collect {
             let [a, b, c, d, ..] = t.as_coeffs();
             let size = ((a * d - b * c).abs().sqrt() * 1000.0 * em) as f32;
             let text = match g.as_unicode() {
-                Some(BfString::Char(c)) => c.to_string(),
+                Some(BfString::Char(c)) => {
+                    self.accents |= combining(c).is_some();
+                    c.to_string()
+                }
                 Some(BfString::String(s)) => s,
                 None => String::new(),
             };
@@ -1060,7 +1120,7 @@ fn place(g: &RawGlyph) -> (String, [u32; 4]) {
 }
 
 fn collect(b: &HayroBackend, index: usize, styled: bool, clipped: Option<Vec<RawGlyph>>, visibility: Arc<OcgVisibility>) -> (PageContent, Vec<RawGlyph>, bool) {
-    let mut dev = Collect { areas: Default::default(), cells: Default::default(), painted: Vec::new(), clips: Vec::new(), groups: Vec::new(), stamp: Vec::new(), fills: 0, out: PageContent::default(), clipped, calls: 0, styled, marked: Vec::new(), zero_advance: Vec::new(), from_actual: Vec::new(), fonts: Vec::new(), seen: Vec::new(), type3: Vec::new() };
+    let mut dev = Collect { areas: Default::default(), cells: Default::default(), painted: Vec::new(), clips: Vec::new(), groups: Vec::new(), stamp: Vec::new(), fills: 0, out: PageContent::default(), clipped, calls: 0, styled, marked: Vec::new(), zero_advance: Vec::new(), from_actual: Vec::new(), accents: false, fonts: Vec::new(), seen: Vec::new(), type3: Vec::new() };
     // The thread's render cache holds the document's parsed fonts: a fresh cache per page spent
     // 37% of extraction parsing them again. A stop at the call cap keeps what was collected.
     let mut hid_oc = false;
@@ -1094,5 +1154,14 @@ fn collect(b: &HayroBackend, index: usize, styled: bool, clipped: Option<Vec<Raw
         })
     });
     dev.drop_duplicate_zero_advance_marks();
+    if dev.accents {
+        dev.out.glyphs.dedup_by(|g, last| match accented(g, last).or_else(|| accented(last, g)) {
+            Some(joined) => {
+                *last = joined;
+                true
+            }
+            None => false,
+        });
+    }
     (dev.out, dev.clipped.unwrap_or_default(), hid_oc)
 }

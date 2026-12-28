@@ -689,3 +689,33 @@ fn fill_stroke_and_even_odd_clip_operators_keep_text_exclusion() {
         assert_eq!(tp.text().split_whitespace().collect::<Vec<_>>(), ["inside"], "{op}");
     }
 }
+
+/// TeX's older fonts draw an accented letter as two glyphs: "Schrödinger" was read "Schr¨odinger",
+/// and searching for it found nothing.
+#[test]
+fn an_accent_drawn_on_its_letter_is_read_as_one_character() {
+    // Every glyph half an em wide, the dotless i (code 1) 0.278 em.
+    let widths = "278 ".to_string() + &"500 ".repeat(254);
+    let font = obj(&format!(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman /FirstChar 1 /LastChar 255 /Widths [{widths}] /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [1 /dotlessi /dotlessj /breve /caron /dotaccent /ring /hungarumlaut /ogonek] >> >>"
+    ));
+    let read = |ops: &str| text_page(page(&format!("BT /F1 10 Tf 10 100 Td {ops} ET"), vec![font.clone()]));
+    // As TeX sets it: the accent centred on the letter's place, then the letter.
+    let on = |accent: &str, letter: &str| format!("[({accent}) 500 ({letter})] TJ ");
+
+    let accents = [("`", "a"), ("\\264", "e"), ("\\210", "\\002"), ("\\230", "n"), ("\\257", "a"), ("\\003", "g"), ("\\005", "z"), ("\\250", "u"), ("\\006", "a"), ("\\007", "o"), ("\\004", "c"), ("\\270", "c"), ("\\010", "a")];
+    assert_eq!(read(&accents.map(|(a, l)| on(a, l)).concat()).text(), "àéĵñāğżüåőčçą");
+    // A cedilla goes on a capital after it, and "´", wider than "ı", leaves the space after "así" open.
+    assert_eq!(read("[(S) 500 (\\270)] TJ (ahin) Tj").text(), "Şahin");
+    assert_eq!(read("[(as) 111 (\\264) 389 (\\001) -230 (que)] TJ").text(), "así que");
+    // On a capital it's higher, and the letter's box reaches up over it.
+    let capital = read("2.5 Ts [(\\264) 500] TJ 0 Ts (E) Tj");
+    assert_eq!(capital.text(), "É");
+    let b = capital.chars[0].quad.bbox();
+    assert!([b.x0 - 10.0, b.y0 - 88.7, b.x1 - 15.0, b.y1 - 102.2].iter().all(|d| d.abs() < 0.1), "{b:?}");
+
+    // Beside a letter, on two of them, or on the line above, it stands for itself.
+    for (ops, text) in [("(20 \\260C \\264a\\264) Tj", "20 °C ´a´"), ("[-250 (\\210) 750 (aa)] TJ", "aˆa"), ("(\\250) Tj 0 -12 Td (o) Tj", "¨\no")] {
+        assert_eq!(read(ops).text(), text);
+    }
+}
