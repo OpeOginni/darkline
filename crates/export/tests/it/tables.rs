@@ -2485,3 +2485,36 @@ fn hybrid_two_line_header_with_numbers_and_years_stays_header() {
         assert!(md.lines().any(|l| l.trim() == want), "missing `{want}`:\n{md}");
     }
 }
+
+/// A real bug's guard: a CV's dates, set at the right of each job's title, came out together after
+/// the last job. A margin note beside wrapped text stays out of the sentence.
+#[test]
+fn dates_beside_a_title_stay_with_it_and_margin_notes_out_of_the_text() {
+    let run_md = |tag: &str, c: &str| {
+        let (doc, path) = open_temp(tag, &page_pdf(c));
+        let mut buf = Vec::new();
+        export(&doc, &[0], &Options::default(), None, &CancelToken::new(), &mut buf).unwrap();
+        let _ = std::fs::remove_file(path);
+        String::from_utf8(buf).unwrap()
+    };
+    let mut c = String::new();
+    for (y, title, dates, did) in [
+        (700.0, "Maths Teacher, Greenfield College", "2018 - 2024", "Taught maths to classes of 30 to 35 students aged 13 to 17 for six years."),
+        (674.0, "Data Volunteer, Lagos Food Bank", "2023 - 2024", "Cleaned donation records and produced a monthly dashboard for the board."),
+    ] {
+        text_at_size(&mut c, 10.0, 60.0, y, title);
+        text_at_size(&mut c, 10.0, 490.0, y, dates);
+        text_at_size(&mut c, 10.0, 60.0, y - 13.0, did);
+    }
+    let md = run_md("job-dates", &c);
+    assert!(md.contains("Greenfield College 2018 - 2024\n"), "{md}");
+    assert!(md.contains("Lagos Food Bank 2023 - 2024\n"), "{md}");
+
+    let mut c = String::new();
+    text_at_size(&mut c, 10.0, 60.0, 700.0, "The committee met to review the plan, and the chair then asked each region to");
+    text_at_size(&mut c, 10.0, 60.0, 687.0, "go ahead, provided that the costs stay within the budget agreed last year in");
+    text_at_size(&mut c, 10.0, 440.0, 687.0, "See page 4");
+    text_at_size(&mut c, 10.0, 60.0, 674.0, "Tallinn and Lagos. The board will publish a short summary in the autumn.");
+    let md = run_md("margin-note", &c);
+    assert!(md.contains("last year in Tallinn and Lagos"), "{md}");
+}

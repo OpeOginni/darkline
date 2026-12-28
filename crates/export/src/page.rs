@@ -1,6 +1,7 @@
 //! Pass 1, a page at a time (pages in parallel): the page read with styles, its lines as
 //! styled spans, its tables and figures, its lines grouped into blocks, and their reading order.
 
+use crate::doc::{marker, page_number};
 use crate::model::{CellSpan, Link, Span, TableMethod};
 use crate::tables::{self, Found};
 use crate::{ImageWriter, TableGeom, Tables};
@@ -42,6 +43,9 @@ pub(crate) struct Line {
     pub chars: Vec<Range<usize>>,
     /// Joined from pieces drawn apart on one baseline (a label and its value).
     pub pieces: bool,
+    /// Where its own text ends, a line at its right joined to it (`join_asides`): a heading is
+    /// known by the text before.
+    pub lead: Option<usize>,
     /// Drawn in render mode 3 (`3 Tr`, an OCR layer over a scan): never visible in a figure's
     /// image, so never one of the figure's labels.
     pub invisible: bool,
@@ -302,7 +306,7 @@ fn read_line(tp: &TextPage, li: usize, flags: &[Flags], links: &[(Rect, Link)], 
     let text: String = spans.iter().map(|s| s.text.as_str()).collect();
     let bbox = real.iter().fold(Rect::EMPTY, |r, &i| r.union(&tp.chars[i].quad.bbox()));
     let chars = std::iter::once(idx[0]..idx[idx.len() - 1] + 1).collect();
-    Some(Line { spans, text, bbox, size, bold: bold_n * 10 >= own.len() * 9, mono, advance, order: li, chars, pieces: false, invisible: false })
+    Some(Line { spans, text, bbox, size, bold: bold_n * 10 >= own.len() * 9, mono, advance, order: li, chars, pieces: false, lead: None, invisible: false })
 }
 
 /// A right-to-left letter (Hebrew, Arabic and their kin).
@@ -694,6 +698,85 @@ fn pair_weights(groups: &mut [Vec<Line>], rules: &[Rect], scan_ops: &mut usize) 
         i += 2;
     }
     *scan_ops = scan_ops.saturating_add(MAX_LINE_SCAN_OPS - budget);
+}
+
+/// A year on its own, a job's or a degree's, though `page_number` takes it for one.
+fn is_year(t: &str) -> bool {
+    t.trim().parse::<u32>().is_ok_and(|n| (1900..2100).contains(&n))
+}
+
+// Whether `line` ends on purpose above `next`, in a block that reaches `right`: `next` is a bullet,
+// `line` a short label ("Name:"), or the next word would have fitted after it, which wrapped text
+// never leaves room for. Not above lower case, which goes on with a sentence.
+fn ends_before(line: &Line, next: &Line, right: f32) -> bool {
+    let text = next.text.trim_start();
+    if text.starts_with(char::is_lowercase) {
+        return false;
+    }
+    let word = text.split_whitespace().next().unwrap_or("").chars().count();
+    let width = next.bbox.width() * word as f32 / next.text.chars().count().max(1) as f32;
+    matches!(marker(text), Some((false, ..)))
+        || line.text.trim_end().ends_with(':') && line.text.chars().count() < 28
+        || line.bbox.x1 + width + 1.5 * line.size < right
+}
+
+// A line on its own at the right of a block's line (a job's dates beside its title) that the page
+// reads between that line and the next: one row, so it joins that line and the block ends there.
+// Left apart, it was read after the whole block. All of a block's or none: with anything else at
+// its right (a column, a form's answers) the block stays whole. Not over a vertical rule, in code
+// or a scan's own text, nor a list's item or a page number, which a contents page's headings do
+// without.
+fn join_asides(groups: &mut Vec<Vec<Line>>, rules: &[Rect], scan_ops: &mut usize) {
+    let mut budget = MAX_LINE_SCAN_OPS;
+    let mut by_y1: Vec<(f32, f32, usize)> = groups.iter().enumerate().flat_map(|(g, ls)| ls.iter().map(move |l| (l.bbox.y1, l.bbox.x0, g))).collect();
+    by_y1.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut joins: Vec<(usize, usize, usize)> = Vec::new();
+    'blocks: for (b, block) in groups.iter().enumerate() {
+        let right = block.iter().map(|l| l.bbox.x1).fold(0.0, f32::max);
+        let from = joins.len();
+        for (k, pair) in block.windows(2).enumerate() {
+            let (line, next) = (&pair[0], &pair[1]);
+            let (y, tol) = (line.bbox.y1, 0.5 * line.size);
+            let level = &by_y1[by_y1.partition_point(|r| r.0 < y - tol)..by_y1.partition_point(|r| r.0 <= y + tol)];
+            if level.len() + rules.len() > budget {
+                joins.truncate(from);
+                break 'blocks;
+            }
+            budget -= level.len();
+            let mut beside = level.iter().filter(|r| r.2 != b && r.1 >= line.bbox.x1);
+            let Some(&(_, _, g)) = beside.next() else { continue };
+            let aside = &groups[g][0];
+            budget -= rules.len();
+            let mid = line.bbox.center().y;
+            let joined = beside.next().is_none()
+                && groups[g].len() == 1
+                && (line.order..next.order).contains(&aside.order)
+                && (aside.bbox.y1 - y).abs() <= 0.2 * line.size
+                && aside.bbox.x0 - line.bbox.x1 >= line.size
+                && !(line.mono || line.invisible || aside.mono || aside.invisible)
+                && (is_year(&aside.text) || !page_number(&aside.text))
+                && marker(&aside.text).is_none()
+                && ends_before(line, next, right)
+                && !rules.iter().any(|r| r.height() > r.width() && r.y0 <= mid && mid <= r.y1 && r.center().x >= line.bbox.x1 && r.center().x <= aside.bbox.x0);
+            if !joined {
+                joins.truncate(from);
+                continue 'blocks;
+            }
+            joins.push((b, k, g));
+        }
+    }
+    *scan_ops = scan_ops.saturating_add(MAX_LINE_SCAN_OPS - budget);
+    // Last first: a block's earlier lines keep their places.
+    for (b, k, g) in joins.into_iter().rev() {
+        // Text drawn twice (a false bold) makes two blocks with one aside: the first to take it has it.
+        let Some(aside) = groups[g].pop() else { continue };
+        let rest = groups[b].split_off(k + 1);
+        let line = &mut groups[b][k];
+        line.lead = Some(line.text.len());
+        join_piece(line, aside);
+        groups.push(rest);
+    }
+    groups.retain(|g| !g.is_empty());
 }
 
 /// A recursive XY-cut over boxes: columns first when both sides hold running text, else rows.
@@ -1350,6 +1433,9 @@ pub(crate) fn read(doc: &Document, page: usize, range: Option<Range<usize>>, how
     }
     if !rtl_page {
         pair_weights(&mut groups, &content.rules, &mut scan_ops);
+        if consistent {
+            join_asides(&mut groups, &content.rules, &mut scan_ops);
+        }
     }
     enum Raw {
         Block(Vec<Line>),
