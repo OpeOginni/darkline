@@ -513,6 +513,20 @@ ET";
     assert_eq!(tp.text().trim(), "हि कि दी fi");
 }
 
+/// TeX's fonts map their hyphen to U+00AD: a CV's "Front-end" was read "Front\u{AD}end", which Find
+/// couldn't find as it's printed and copied without its hyphen.
+#[test]
+fn a_soft_hyphen_drawn_inside_a_line_is_a_hyphen() {
+    let letters: Vec<(u16, char)> = ('a'..='z').chain([' ']).map(|c| (c as u16, c)).chain([(0x2d, '\u{AD}')]).collect();
+    let hex = |s: &str| s.chars().map(|c| format!("{:04X}", c as u32)).collect::<String>();
+    let content = format!("BT /F1 6 Tf 10 120 Td <{}> Tj 0 -8 Td <{}> Tj ET", hex("front-end may - june cloud-"), hex("native"));
+    let tp = text_page(page(&content, [cid_truetype("ArialMT", Some("7 0 R"), ""), vec![to_unicode("Adobe-Identity-UCS", &letters)]].concat()));
+    assert_eq!(tp.text(), "front-end may - june cloud\u{AD}\nnative");
+    for q in ["front-end", "may - june", "cloudnative"] {
+        assert_eq!(tp.find(q, reader_core::SearchOptions::default()).len(), 1, "{q}");
+    }
+}
+
 #[test]
 fn actual_text_preserves_soft_hyphen_and_blocks_spoofing_and_malformed_bdc() {
     let helv = vec![obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")];

@@ -565,6 +565,8 @@ impl<'a> Face<'a> {
         match &self.font {
             Some(f) => match f.glyph(f.map_code(code), code) {
                 FontGlyph::Outline(g) => g.as_unicode().map(|b| match b {
+                    // A soft hyphen with width is drawn: a hyphen, as the page's text reads it.
+                    hayro_font::hayro_cmap::BfString::Char('\u{AD}') if self.info.widths.get(&code).copied().unwrap_or(self.info.default) * self.info.scale > 0.15 => "-".into(),
                     hayro_font::hayro_cmap::BfString::Char(c) => c.to_string(),
                     hayro_font::hayro_cmap::BfString::String(s) => s,
                 }),

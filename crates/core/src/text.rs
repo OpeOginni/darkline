@@ -1071,6 +1071,15 @@ impl TextPage {
         }
         let mut back = Vec::new();
         let rtl = to_logical(&mut cells, |c| c.0, |c| c.2, page_rtl, &mut back);
+        // A soft hyphen inside the line: drawn (it has width), it's a hyphen the reader sees (TeX's
+        // fonts map theirs to U+00AD: a CV's "Front-end"). At the line's end it may split a word.
+        let end = cells.len() - 1;
+        for (c, q, size, ..) in &mut cells[..end] {
+            let [a, b, ..] = q.points;
+            if *c == '\u{00AD}' && (b.x - a.x).hypot(b.y - a.y) > 0.15 * *size {
+                *c = '-';
+            }
+        }
         let start = self.chars.len();
         reversed.extend(back.into_iter().map(|k| start + k));
         let wstart = self.words.len();

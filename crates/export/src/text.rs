@@ -75,8 +75,12 @@ pub fn lines_text(tp: &TextPage, vocab: &Vocabulary) -> String {
             let right: String = chars(next).skip(lead).take_while(|c| !c.is_whitespace()).collect();
             let token: String = right.trim_end_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
             let keep = crate::doc::compound_hyphen_in(&stem, &token, has);
-            if !keep {
+            let soft = out.ends_with('\u{AD}');
+            if !keep || soft {
                 out.truncate(out.len() - hy);
+            }
+            if keep && soft {
+                out.push('-');
             }
             out.push_str(&right);
             skip = lead + right.chars().count();
